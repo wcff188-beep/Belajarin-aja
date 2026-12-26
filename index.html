@@ -589,17 +589,91 @@ const _nav=nav;nav=function(p){_nav(p);if(p==='game')setTimeout(()=>{initGame();
 // ===== AKUN SISWA, STATISTIK, ADMIN =====
 
 const ROSTER=["A'ISY PUTRI RAHAYU","ANGEL SILVIANA","ANGGITA PUTRI AULIA PANGGABEAN","ARNHILDA VIVIA DANASTRI","AUREL ZAHRA SUTAWIJAYA","AZZAHRA APRILIYANI","CAHYA HALIMATUL AULIA","DALILATI BATRISYIA SAJIDAH","DEVI SEFTIANA FITRI","FARAH HASANAH PUTRI","GEISHAVINKA NAMIRA MALENGGA","HAERANI NUR KAMILA","HAMIDAH","KEISHA NABILAH SAKHI","KEISHA RAMADANTI EL CHAIRY","LUSIANAH JUNITA PUTRI","MUTIARA LEDENSKI PANGARIBUAN","NABILLA NOER RAMADHANI","NADIV YAQZAN RAY","NATASYA AULIA PUTRI","PIKA APRIANTI","PUTRI AYU NABILA","PUTRI FETO ZAHIRAH","PUTRI REGINA","RAFFINZA KHAIRISMA DESWIRA","RAHMAT APRILLA SAMSONG","ROIS HANIF ALFIROS","RUTH MEIQUILLA SYAH","SAFA LAILA RAMADHANI","SHAFA RIZKI ALLIYAH","SILVIANI PUTRI","SYIFA AZZAHRAH DAHLIA","TSARAUNA AFIFA SHOLEHA","ZALFA NAURA RIYANTI","ZUL NAILA ASSYIFA"];
-const ADMIN_PIN='1234',DB_KEY='bbr_v3_data',SES_KEY='bbr_v3_user';
+const ADMIN_PIN='1234',SES_KEY='bbr_v3_user';
+const API_BASE='https://administrative-evolution-road-rca.trycloudflare.com';
+const API_SITE='belajarin-aja',API_USER='kelas',KEY_PREFIX='student:';
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const tc=s=>s.toLowerCase().replace(/(^|\s)(\p{L})/gu,(m,a,b)=>a+b.toUpperCase());
 const memS={};
-const lget=k=>{try{return localStorage.getItem(k)}catch(e){return memS[k]||null}},lset=(k,v)=>{try{localStorage.setItem(k,v)}catch(e){memS[k]=v}};
 const sget=k=>{try{return sessionStorage.getItem(k)}catch(e){return memS['s'+k]||null}},sset=(k,v)=>{try{v==null?sessionStorage.removeItem(k):sessionStorage.setItem(k,v)}catch(e){memS['s'+k]=v}};
-let DB={};try{DB=JSON.parse(lget(DB_KEY))||{}}catch(e){DB={}}
+let DB={},saveChain=Promise.resolve(),syncingCount=0,skipSave=false;
 let user=null,isAdmin=false,selIdx=-1;
 const blank=()=>({chapters:[],xp:0,quiz:{best:null,last:null,tries:0,hist:[]},game:{played:0,wins:0,losses:0,pts:0,smash:0,rally:0},logins:0,last:null});
-const saveDB=()=>lset(DB_KEY,JSON.stringify(DB));
-function saveStudent(){if(!user||!DB[user])return;DB[user].chapters=[...completed];DB[user].xp=xp;saveDB()}
+
+// Indikator status koneksi database di pojok kanan atas/bawah
+const dbBadge=document.createElement('div');
+dbBadge.id='dbStatus';
+dbBadge.setAttribute('role','status');
+dbBadge.setAttribute('aria-live','polite');
+dbBadge.style.cssText='position:fixed;right:14px;bottom:14px;z-index:50;padding:7px 12px;border-radius:999px;font-size:11px;font-weight:700;background:#09132cee;border:1px solid #2b4e8c;color:#cbd5e1;pointer-events:none;box-shadow:0 4px 16px #0006';
+if(window.innerWidth<=720)dbBadge.style.bottom='76px';
+document.body.appendChild(dbBadge);
+window.addEventListener('resize',()=>{dbBadge.style.bottom=window.innerWidth<=720?'76px':'14px'});
+function setDbBadge(state,text){
+ const colors={ok:['#3dff91','#1f6b47'],saving:['#ffc94a','#7a5f1f'],err:['#ff7b7b','#7a2626']};
+ const [fg,bd]=colors[state]||colors.ok;
+ dbBadge.style.color=fg;dbBadge.style.borderColor=bd;dbBadge.textContent='● '+text;
+}
+
+async function apiJson(path,options={}){
+ const res=await fetch(API_BASE+path,options);
+ const data=await res.json().catch(()=>({}));
+ if(!res.ok)throw new Error(data.error||'HTTP '+res.status);
+ return data;
+}
+async function loadAllFromRemote(){
+ const qs=`site=${encodeURIComponent(API_SITE)}&user=${encodeURIComponent(API_USER)}`;
+ const payload=await apiJson('/api/storage?'+qs);
+ const next={};
+ for(const [k,v] of Object.entries(payload.data||{})){
+  if(!k.startsWith(KEY_PREFIX))continue;
+  const name=k.slice(KEY_PREFIX.length);
+  if(!ROSTER.includes(name))continue;
+  try{next[name]=Object.assign(blank(),JSON.parse(v))}catch(_e){}
+ }
+ DB=next;
+ setDbBadge('ok','DB terhubung');
+ return DB;
+}
+function saveStudentToRemote(name){
+ if(!name||!DB[name])return Promise.resolve();
+ const snapshot=Object.assign(blank(),JSON.parse(JSON.stringify(DB[name])));
+ syncingCount++;setDbBadge('saving','Menyimpan ke DB...');
+ const task=saveChain.then(()=>apiJson('/api/storage',{
+  method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({site:API_SITE,user_id:API_USER,key:KEY_PREFIX+name,value:snapshot})
+ })).then(()=>{
+  syncingCount=Math.max(0,syncingCount-1);
+  if(syncingCount===0)setDbBadge('ok','Tersimpan di DB');
+ }).catch(err=>{
+  syncingCount=Math.max(0,syncingCount-1);
+  setDbBadge('err','Gagal simpan ke DB');
+  console.error('Gagal menyimpan ke database:',err);
+ });
+ saveChain=task;
+ return task;
+}
+async function saveBulkToRemote(names){
+ const items={};
+ for(const name of names){if(DB[name])items[KEY_PREFIX+name]=DB[name]}
+ if(!Object.keys(items).length)return;
+ setDbBadge('saving','Mengimpor ke DB...');
+ await apiJson('/api/storage',{
+  method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({site:API_SITE,user_id:API_USER,items})
+ });
+ setDbBadge('ok','Tersimpan di DB');
+}
+async function clearRemoteDB(){
+ const qs=`site=${encodeURIComponent(API_SITE)}&user=${encodeURIComponent(API_USER)}`;
+ setDbBadge('saving','Menghapus DB...');
+ await apiJson('/api/storage?'+qs,{method:'DELETE'});
+ DB={};
+ setDbBadge('ok','DB kosong');
+}
+function saveStudent(){if(!user||!DB[user]||skipSave)return;DB[user].chapters=[...completed];DB[user].xp=xp;saveStudentToRemote(user)}
 function calc(r){const prog=Math.round(r.chapters.length/18*100),q=r.quiz.best==null?0:r.quiz.best,g=Math.min(100,r.game.wins*50);return{prog,q,g,fin:Math.round(q*.5+prog*.3+g*.2)}}
 const fmt=t=>t?new Date(t).toLocaleString('id-ID',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}):'—';
 
@@ -637,10 +711,26 @@ function applyUser(){
  if(isAdmin){$('lvlTxt').textContent='Mode guru';['navAdmin','mbAdmin'].forEach(i=>$(i).style.display='')}
  else{refreshLevel();renderProfile()}
  $('login').classList.add('hidden')}
-function enter(name){
- user=name;const r=DB[name]||(DB[name]=blank());r.logins++;r.last=Date.now();completed=new Set(r.chapters);xp=r.xp;saveDB();sset(SES_KEY,name);
- applyUser();renderChapters();renderLesson();updateProgress();nav('home')}
-function enterAdmin(){isAdmin=true;sset(SES_KEY,'__ADMIN__');applyUser();renderAdmin();nav('admin')}
+async function enter(name){
+ const goBtn=$('stuGo');if(goBtn){goBtn.disabled=true;goBtn.textContent='Memuat dari database...'}
+ setDbBadge('saving','Memuat data...');
+ try{
+  await loadAllFromRemote();
+ }catch(err){
+  setDbBadge('err','DB tidak terhubung');
+  alert('Tidak bisa terhubung ke database server. Pastikan server & tunnel laptop aktif.\nDetail: '+err.message);
+  renderStuList();$('login').classList.remove('hidden');return;
+ }
+ user=name;const r=DB[name]||(DB[name]=blank());r.logins++;r.last=Date.now();completed=new Set(r.chapters);xp=r.xp;
+ sset(SES_KEY,name);applyUser();renderChapters();renderLesson();
+ skipSave=true;updateProgress();skipSave=false;
+ await saveStudentToRemote(name);
+ nav('home')}
+async function enterAdmin(){
+ isAdmin=true;sset(SES_KEY,'__ADMIN__');applyUser();nav('admin');
+ setDbBadge('saving','Memuat data kelas...');
+ try{await loadAllFromRemote()}catch(err){setDbBadge('err','DB tidak terhubung');console.error(err)}
+ renderAdmin()}
 
 // ----- layar login -----
 function renderStuList(){
@@ -672,12 +762,20 @@ $('admCsv').onclick=()=>{
  const H=['No','Nama','Terakhir masuk','Jumlah masuk','Materi (%)','Bab selesai','XP','Kuis terbaik','Kuis terakhir','Percobaan kuis','Game dimainkan','Menang','Kalah','Reli terbaik','Smash','Nilai akhir'];
  const L=[H].concat(ROSTER.map((n,i)=>{const r=DB[n];if(!r)return [i+1,tc(n),'Belum masuk'];const c=calc(r);return[i+1,tc(n),fmt(r.last),r.logins,c.prog,r.chapters.length,r.xp,r.quiz.best==null?'':r.quiz.best,r.quiz.last==null?'':r.quiz.last,r.quiz.tries,r.game.played,r.game.wins,r.game.losses,r.game.rally,r.game.smash,c.fin]}));
  dl('nilai-siswa.csv','\ufeff'+L.map(a=>a.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\r\n'),'text/csv')};
-$('admImp').onchange=async e=>{let n=0;for(const f of e.target.files){try{const j=JSON.parse(await f.text());if(j&&ROSTER.includes(j.name)&&j.rec){const o=DB[j.name];if(!o||(j.rec.last||0)>=(o.last||0)){DB[j.name]=Object.assign(blank(),j.rec);n++}}}catch(x){}}saveDB();renderAdmin();alert(n+' hasil siswa berhasil diimpor.');e.target.value=''};
-$('admReset').onclick=()=>{if(confirm('Hapus SEMUA data siswa di perangkat ini? Tindakan ini tidak bisa dibatalkan.')){DB={};saveDB();renderAdmin()}};
-const _nav2=nav;nav=function(p){if(p==='admin'&&!isAdmin)return;_nav2(p);if(p==='admin')renderAdmin()};
+$('admImp').onchange=async e=>{
+ const updated=[];
+ for(const f of e.target.files){try{const j=JSON.parse(await f.text());if(j&&ROSTER.includes(j.name)&&j.rec){const o=DB[j.name];if(!o||(j.rec.last||0)>=(o.last||0)){DB[j.name]=Object.assign(blank(),j.rec);updated.push(j.name)}}}catch(x){}}
+ try{await saveBulkToRemote(updated);alert(updated.length+' hasil siswa berhasil diimpor ke database.')}catch(err){setDbBadge('err','Gagal impor');alert('Gagal menyimpan impor ke database: '+err.message)}
+ renderAdmin();e.target.value=''};
+$('admReset').onclick=async ()=>{
+ if(!confirm('Hapus SEMUA data siswa di database server? Tindakan ini tidak bisa dibatalkan.'))return;
+ try{await clearRemoteDB();renderAdmin()}catch(err){setDbBadge('err','Gagal hapus');alert('Gagal menghapus database: '+err.message)}};
+const _nav2=nav;nav=function(p){if(p==='admin'&&!isAdmin)return;_nav2(p);if(p==='admin'){loadAllFromRemote().then(renderAdmin).catch(err=>console.error(err));renderAdmin()}};
 
 // ----- mulai -----
 renderStuList();
+setDbBadge('saving','Cek database...');
+apiJson('/api/health').then(()=>setDbBadge('ok','DB terhubung')).catch(()=>setDbBadge('err','DB tidak terhubung'));
 (function(){const s=sget(SES_KEY);if(s==='__ADMIN__')enterAdmin();else if(s&&ROSTER.includes(s))enter(s);else $('login').classList.remove('hidden')})();
 </script>
 </body></html>
